@@ -1538,7 +1538,7 @@ var cadernoRespostas = {}; /* respostas transitórias ao refazer no caderno */
 function carregarDB(){
   var padrao = {
     atual: SIMULADO_PADRAO.id, importados: [], tentativas: {}, caderno: [],
-    apostilas: [], historico: [], diasEstudo: [], rascunhos: [],
+    apostilas: [], historico: [], diasEstudo: [], rascunhos: [], cadernoRemovidos: [],
     prefs: { temaClaro: false, fonteGrande: false, limiteMinutos: 0, dataProva: "2027-01-17",
              sync: { usuario: "", repo: "", token: "", bateriasImportadas: {}, ultimaSync: null } }
   };
@@ -1555,6 +1555,7 @@ function carregarDB(){
     dados.historico = Array.isArray(dados.historico) ? dados.historico : [];
     dados.diasEstudo = Array.isArray(dados.diasEstudo) ? dados.diasEstudo : [];
     dados.rascunhos = Array.isArray(dados.rascunhos) ? dados.rascunhos : [];
+    dados.cadernoRemovidos = Array.isArray(dados.cadernoRemovidos) ? dados.cadernoRemovidos : [];
     dados.prefs = dados.prefs && typeof dados.prefs === "object" ? dados.prefs : padrao.prefs;
     if(typeof dados.prefs.limiteMinutos !== "number") dados.prefs.limiteMinutos = 0;
     if(!dados.prefs.dataProva) dados.prefs.dataProva = "2027-01-17";
@@ -1567,8 +1568,15 @@ function carregarDB(){
     return dados;
   }catch(e){ return padrao; }
 }
+var idbAtivo = false, idbBanco = null;
 function salvarDB(){
-  try{ localStorage.setItem(CHAVE_DB, JSON.stringify(DB)); return true; }
+  try{
+    /* Com IndexedDB ativo, as apostilas moram lá (armazenamento grande)
+       e não ocupam a gavetinha do localStorage. */
+    var copia = idbAtivo ? Object.assign({}, DB, { apostilas: [] }) : DB;
+    localStorage.setItem(CHAVE_DB, JSON.stringify(copia));
+    return true;
+  }
   catch(e){ return false; /* armazenamento cheio ou indisponível */ }
 }
 function todosSimulados(){ return [SIMULADO_PADRAO].concat(DB.importados); }
@@ -2237,6 +2245,7 @@ $("cadernoConteudo").addEventListener("click", function(ev){
     return;
   }
   if(ev.target.closest("[data-caderno-remover]")){
+    if(item) DB.cadernoRemovidos.push(chaveCaderno(item));
     DB.caderno = DB.caderno.filter(function(it){ return it.id !== id; });
     delete cadernoRespostas[id];
     salvarDB();
@@ -2254,7 +2263,7 @@ function montarExportacao(){
   var r = calcularResultado(sim, tent);
   return {
     app: "Operação TI 4 em 1",
-    versao: 5,
+    versao: 6,
     exportadoEm: new Date().toISOString(),
     simulado: {
       id: sim.id, titulo: sim.titulo, banca: sim.banca,
@@ -2712,7 +2721,8 @@ $("btnAdicionarApostila").addEventListener("click", function(){
     adicionadoEm: new Date().toISOString()
   };
   DB.apostilas.push(apostila);
-  if(!salvarDB()){
+  persistirApostilas();
+  if(!salvarDB() && !idbAtivo){
     DB.apostilas = DB.apostilas.filter(function(ap){ return ap.id !== apostila.id; });
     mostrarMensagem("msgBanco", "✗ Texto grande demais para o armazenamento do navegador neste aparelho. Divida a apostila em capítulos menores e cadastre um por vez.", "erro");
     return;
@@ -2904,6 +2914,7 @@ $("listaApostilas").addEventListener("click", function(ev){
     if(!apExc) return;
     if(!confirm("Excluir a apostila \"" + apExc.titulo + "\" do Banco de Informações?")) return;
     DB.apostilas = DB.apostilas.filter(function(ap){ return ap.id !== apExc.id; });
+    persistirApostilas();
     salvarDB();
     renderBanco();
   }
@@ -3210,6 +3221,64 @@ $("listaRascunhos").addEventListener("click", function(ev){
 });
 
 /* ============================================================
+   BANCO DE APOSTILAS NO INDEXEDDB (armazenamento grande)
+   Migra automaticamente as apostilas do localStorage.
+   ============================================================ */
+function abrirIDB(){
+  return new Promise(function(resolve){
+    if(!window.indexedDB){ resolve(null); return; }
+    var req;
+    try{ req = indexedDB.open("operacao-ti", 1); }catch(e){ resolve(null); return; }
+    req.onupgradeneeded = function(){
+      var db = req.result;
+      if(!db.objectStoreNames.contains("apostilas")){
+        db.createObjectStore("apostilas", { keyPath: "id" });
+      }
+    };
+    req.onsuccess = function(){ resolve(req.result); };
+    req.onerror = function(){ resolve(null); };
+  });
+}
+function idbTodasApostilas(db){
+  return new Promise(function(resolve){
+    try{
+      var req = db.transaction("apostilas", "readonly").objectStore("apostilas").getAll();
+      req.onsuccess = function(){ resolve(req.result || []); };
+      req.onerror = function(){ resolve([]); };
+    }catch(e){ resolve([]); }
+  });
+}
+function persistirApostilas(){
+  if(!idbAtivo || !idbBanco) return;
+  try{
+    var store = idbBanco.transaction("apostilas", "readwrite").objectStore("apostilas");
+    var idsAtuais = {};
+    DB.apostilas.forEach(function(ap){ idsAtuais[ap.id] = true; store.put(ap); });
+    var req = store.getAllKeys();
+    req.onsuccess = function(){
+      (req.result || []).forEach(function(id){ if(!idsAtuais[id]) store.delete(id); });
+    };
+  }catch(e){ /* mantém a cópia em memória */ }
+}
+function carregarApostilasIDB(){
+  return abrirIDB().then(function(db){
+    if(!db) return false;
+    idbBanco = db;
+    idbAtivo = true;
+    return idbTodasApostilas(db).then(function(salvas){
+      var ids = {};
+      salvas.forEach(function(ap){ ids[ap.id] = true; });
+      DB.apostilas.forEach(function(ap){ if(!ids[ap.id]) salvas.push(ap); });
+      DB.apostilas = salvas;
+      persistirApostilas();
+      salvarDB(); /* tira as apostilas do localStorage */
+      renderBanco();
+      return true;
+    });
+  });
+}
+
+/* ============================================================
    SINCRONIZAÇÃO COM O GARUK VIA GITHUB
    - Envia dados/estado.json (resultado, histórico, caderno)
    - Baixa baterias/*.json novas e importa automaticamente
@@ -3242,6 +3311,9 @@ function enviarEstadoParaGithub(){
   estado.historico = DB.historico;
   estado.diasEstudo = DB.diasEstudo;
   estado.cadernoTotal = DB.caderno.length;
+  estado.caderno = DB.caderno;
+  estado.cadernoRemovidos = DB.cadernoRemovidos || [];
+  estado.rascunhos = DB.rascunhos;
   estado.cadernoPorBloco = {};
   DB.caderno.forEach(function(item){
     estado.cadernoPorBloco[item.bloco] = (estado.cadernoPorBloco[item.bloco] || 0) + 1;
@@ -3301,6 +3373,71 @@ function baixarBateriasNovas(){
     });
   });
 }
+/* Mesclagem entre aparelhos: baixa o estado do repositório e une
+   histórico, dias de estudo, caderno e rascunhos antes de enviar. */
+function chaveCaderno(item){ return String((item && item.enunciado) || "").slice(0, 140); }
+function mesclarEstadoRemoto(remoto){
+  if(!remoto || typeof remoto !== "object") return 0;
+  var mudancas = 0;
+  var chavesHist = {};
+  DB.historico.forEach(function(h){
+    chavesHist[h.data + "|" + h.simuladoTitulo + "|" + h.percentual] = true;
+  });
+  (remoto.historico || []).forEach(function(h){
+    var chave = h.data + "|" + h.simuladoTitulo + "|" + h.percentual;
+    if(!chavesHist[chave]){ DB.historico.push(h); chavesHist[chave] = true; mudancas++; }
+  });
+  DB.historico.sort(function(a, b){ return String(a.data) < String(b.data) ? -1 : 1; });
+  if(DB.historico.length > 100) DB.historico = DB.historico.slice(-100);
+  (remoto.diasEstudo || []).forEach(function(dia){
+    if(DB.diasEstudo.indexOf(dia) === -1){ DB.diasEstudo.push(dia); mudancas++; }
+  });
+  DB.diasEstudo.sort();
+  var removidos = {};
+  (DB.cadernoRemovidos || []).concat(remoto.cadernoRemovidos || []).forEach(function(k){
+    removidos[k] = true;
+  });
+  DB.cadernoRemovidos = Object.keys(removidos);
+  var antesCaderno = DB.caderno.length;
+  DB.caderno = DB.caderno.filter(function(item){ return !removidos[chaveCaderno(item)]; });
+  var chavesCaderno = {};
+  DB.caderno.forEach(function(item){ chavesCaderno[chaveCaderno(item)] = true; });
+  (remoto.caderno || []).forEach(function(item){
+    var chave = chaveCaderno(item);
+    if(chave && !chavesCaderno[chave] && !removidos[chave]){
+      DB.caderno.push(item);
+      chavesCaderno[chave] = true;
+      mudancas++;
+    }
+  });
+  if(DB.caderno.length !== antesCaderno) mudancas++;
+  var idsRascunhos = {};
+  DB.rascunhos.forEach(function(r){ idsRascunhos[r.id] = true; });
+  (remoto.rascunhos || []).forEach(function(r){
+    if(r && r.id && !idsRascunhos[r.id]){ DB.rascunhos.push(r); mudancas++; }
+  });
+  return mudancas;
+}
+function baixarEMesclarEstado(){
+  return ghFetch("dados/estado.json").then(function(resp){
+    if(resp.status === 404) return null;
+    if(!resp.ok) throw new Error("GitHub respondeu " + resp.status + " ao baixar o estado para mesclar.");
+    return resp.json();
+  }).then(function(dados){
+    if(!dados || !dados.content) return 0;
+    var remoto;
+    try{ remoto = JSON.parse(utf8Base64(dados.content)); }catch(e){ return 0; }
+    var mudancas = mesclarEstadoRemoto(remoto);
+    if(mudancas > 0){
+      salvarDB();
+      renderResultado();
+      renderCaderno();
+      renderDados();
+      renderTopo();
+    }
+    return mudancas;
+  });
+}
 var sincronizando = false;
 function sincronizarComGaruk(manual){
   if(!syncConfigurado()){
@@ -3309,7 +3446,8 @@ function sincronizarComGaruk(manual){
   }
   if(sincronizando) return Promise.resolve(false);
   sincronizando = true;
-  return enviarEstadoParaGithub()
+  return baixarEMesclarEstado()
+    .then(function(){ return enviarEstadoParaGithub(); })
     .then(function(){ return baixarBateriasNovas(); })
     .then(function(novas){
       DB.prefs.sync.ultimaSync = new Date().toISOString();
@@ -3369,6 +3507,7 @@ renderCaderno();
 renderBanco();
 renderRascunhos();
 renderDados();
+carregarApostilasIDB();
 if(syncConfigurado()) sincronizarComGaruk(false);
 </script>
 </body>
